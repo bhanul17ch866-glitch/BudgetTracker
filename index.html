@@ -15499,5 +15499,145 @@ setTimeout(installAll,300);
 })();
 </script>
 
+
+<script id="v62-import-ledger-account-fix">
+(function(){
+  'use strict';
+
+  // Normalize every stored transaction before balance calculations. Older
+  // imports can contain numeric strings (or formatted rupee strings); adding
+  // those directly causes JavaScript string-concatenation balance errors.
+  function amountNumber(value){
+    if(typeof value === 'number') return Number.isFinite(value) ? value : NaN;
+    const cleaned=String(value==null?'':value).replace(/[₹,\s]/g,'').replace(/[^\d.+-]/g,'');
+    return cleaned ? Number(cleaned) : NaN;
+  }
+  function normalizeLedger(){
+    let changed=false;
+    if(!data || typeof data!=='object' || Array.isArray(data)) return false;
+    for(const monthKey of Object.keys(data)){
+      const rows=data[monthKey];
+      if(!Array.isArray(rows)) continue;
+      for(const e of rows){
+        if(!e || typeof e!=='object') continue;
+        const parsed=amountNumber(e.amount);
+        if(Number.isFinite(parsed)){
+          let amount=Math.abs(parsed);
+          let type=String(e.type||'').toLowerCase();
+          if(type==='credit' || type==='received' || type==='income') type='income';
+          else if(type==='debit' || type==='paid' || type==='charged' || type==='expense') type='expense';
+          if(parsed<0) type=type==='income'?'expense':(type==='expense'?'income':type);
+          if(e.amount!==amount){e.amount=amount;changed=true;}
+          if(type && e.type!==type){e.type=type;changed=true;}
+        }
+      }
+    }
+    return changed;
+  }
+
+  // Make all future saves normalize the entire ledger first, so imported
+  // transactions and legacy records use the same numeric accounting model.
+  const originalStorageSave=window.storageSave;
+  if(typeof originalStorageSave==='function'){
+    window.storageSave=function(){
+      normalizeLedger();
+      return originalStorageSave.apply(this,arguments);
+    };
+  }
+
+  // Repair any existing string amounts after the app has finished loading.
+  setTimeout(function(){
+    if(normalizeLedger()){
+      if(typeof originalStorageSave==='function') originalStorageSave();
+      if(typeof window.render==='function') window.render();
+    }
+  },350);
+
+  // Personal and 3D Business are ordinary cash accounts. Save these directly
+  // from the current Import/Scan form to avoid stale chained handlers writing
+  // to the wrong wallet or using an outdated Credit/Debit selection.
+  const priorConfirm=window.confirmSmsImport;
+  function selectedType(){
+    const debit=document.getElementById('sp-type-expense');
+    const credit=document.getElementById('sp-type-income');
+    if(debit && debit.dataset.selected==='1') return 'expense';
+    if(credit && credit.dataset.selected==='1') return 'income';
+    return smsParsed && smsParsed.type==='income' ? 'income' : 'expense';
+  }
+  function parseAmount(value){
+    const n=amountNumber(value);
+    return Number.isFinite(n) && n>0 ? Math.abs(n) : 0;
+  }
+  function validIsoDate(value){
+    const m=String(value||'').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if(!m) return null;
+    const y=Number(m[1]), mo=Number(m[2]), d=Number(m[3]);
+    const dt=new Date(y,mo-1,d);
+    return dt.getFullYear()===y && dt.getMonth()===mo-1 && dt.getDate()===d
+      ? {year:y,month:mo-1} : null;
+  }
+
+  window.confirmSmsImport=function(ev){
+    const wallet=typeof smsWallet!=='undefined' ? smsWallet : '';
+    if(wallet!=='personal' && wallet!=='3d'){
+      return typeof priorConfirm==='function' ? priorConfirm.apply(this,arguments) : false;
+    }
+
+    if(!smsParsed){ if(typeof toast==='function') toast('⚠️ Scan or enter transaction details first'); return false; }
+    const amount=parseAmount(document.getElementById('sp-amount')?.value) || parseAmount(smsParsed.amount);
+    const name=(document.getElementById('sp-name')?.value||'').trim() || String(smsParsed.name||'').trim();
+    const dateValue=document.getElementById('sp-date')?.value || smsParsed.date || '';
+    const dateParts=validIsoDate(dateValue);
+    const time=document.getElementById('sp-time')?.value || smsParsed.time || '';
+    const type=selectedType();
+    const category=(document.getElementById('sp-cat')?.value || smsParsed.category || (type==='income'?'Client Payment':'Other')).trim();
+    const subcategory=(document.getElementById('sp-subcat')?.value || '').trim();
+
+    if(!amount){ if(typeof toast==='function') toast('⚠️ Enter a valid amount'); return false; }
+    if(!name){ if(typeof toast==='function') toast('⚠️ Enter a transaction name'); return false; }
+    if(!dateParts){ if(typeof toast==='function') toast('⚠️ Select a valid transaction date'); return false; }
+
+    const monthKey=key(dateParts.year,dateParts.month);
+    if(!Array.isArray(data[monthKey])) data[monthKey]=[];
+    const entry={
+      id:'scan_'+Date.now()+'_'+Math.random().toString(36).slice(2,8),
+      wallet:wallet,
+      type:type,
+      name:name,
+      amount:amount,
+      category:category,
+      date:dateValue,
+      time:String(time||'')
+    };
+    if(subcategory) entry.subcategory=subcategory;
+    data[monthKey].push(entry);
+
+    // Keep the visible month, account summaries, transaction list and persistent
+    // browser/cloud stores in sync with the exact account selected in the modal.
+    curY=dateParts.year;
+    curM=dateParts.month;
+    if(typeof storageSave==='function') storageSave();
+    if(typeof closeSmsModal==='function') closeSmsModal();
+    if(typeof render==='function') render();
+    if(typeof updateWalletPickBalances==='function') updateWalletPickBalances();
+    if(typeof toast==='function'){
+      const label=wallet==='3d'?'3D Business':'Personal';
+      toast('✓ '+(type==='income'?'Credit':'Debit')+' ₹'+amount.toLocaleString('en-IN')+' saved to '+label);
+    }
+    return true;
+  };
+
+  // Keep the wallet selector's active state and displayed balances current.
+  const oldSetSmsWallet=window.setSmsWallet;
+  if(typeof oldSetSmsWallet==='function'){
+    window.setSmsWallet=function(w){
+      const result=oldSetSmsWallet.apply(this,arguments);
+      setTimeout(function(){ if(typeof updateWalletPickBalances==='function') updateWalletPickBalances(); },0);
+      return result;
+    };
+  }
+})();
+</script>
+
 </body>
 </html>
